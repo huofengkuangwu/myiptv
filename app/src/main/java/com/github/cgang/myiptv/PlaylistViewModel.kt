@@ -1,6 +1,7 @@
 package com.github.cgang.myiptv
 
 import android.app.Application
+import android.content.pm.PackageManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -29,6 +30,19 @@ class PlaylistViewModel(
     private val program = MutableLiveData<Program?>()
 
     private val downloader = Downloader(application.applicationContext)
+
+    // Check if running on TV device (for group auto-selection)
+    private val isTvDevice by lazy {
+        application.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+        application.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+
+    // Loading state
+    private val _isLoading = MutableLiveData<Boolean>()
+    val isLoading: LiveData<Boolean> = _isLoading
+
+    private val _loadingMessage = MutableLiveData<String>()
+    val loadingMessage: LiveData<String> = _loadingMessage
 
     init {
         downloader.register(this)
@@ -96,6 +110,8 @@ class PlaylistViewModel(
     }
 
     fun downloadPlaylist(url: String, maxAge: Int) {
+        _isLoading.value = true
+        _loadingMessage.value = application.getString(R.string.loading_playlist)
         downloader.downloadPlaylist(url, maxAge)
     }
 
@@ -111,8 +127,10 @@ class PlaylistViewModel(
         return tvgUrl
     }
 
-    fun downloadEPG(url: String, maxAge: Int) {
-        downloader.downloadEPG(url, maxAge)
+    fun downloadEPG(url: String, maxAge: Int, format: String? = null) {
+        _isLoading.value = true
+        _loadingMessage.value = application.getString(R.string.loading_epg)
+        downloader.downloadEPG(url, maxAge, format)
     }
 
     fun getProgram(): LiveData<Program?> {
@@ -133,7 +151,8 @@ class PlaylistViewModel(
         synchronized(this) {
             this.channels.set(channels.toList())
             this.groups = newGroups.toList()
-            if (currentGroup == "" && groups.isNotEmpty()) {
+            // Only auto-select first group on TV devices, not handheld
+            if (isTvDevice && currentGroup == "" && groups.isNotEmpty()) {
                 currentGroup = groups[0]
             }
         }
@@ -149,7 +168,7 @@ class PlaylistViewModel(
         }
 
         var index = Playlist.indexOf(channels, url)
-        if (index < 0 || index >= total) {
+        if (index !in 0..<total) {
             return
         }
 
@@ -164,6 +183,21 @@ class PlaylistViewModel(
         if (channel != null) {
             this.playingChannel.value = channel
         }
+    }
+
+    fun getChannelByUrl(url: String): Channel? {
+        val channels = this.channels.get() ?: emptyList()
+        val total = channels.size
+        if (total <= 1) {
+            return null
+        }
+
+        var index = Playlist.indexOf(channels, url)
+        if (index !in 0..<total) {
+            return null
+        }
+
+        return channels.getOrNull(index)
     }
 
     override fun onPrograms(programs: Collection<Program>) {
@@ -182,6 +216,11 @@ class PlaylistViewModel(
             }
         }
         this.programMap.set(programMap)
+    }
+
+    override fun onLoadComplete() {
+        _isLoading.postValue(false)
+        _loadingMessage.postValue("")
     }
 
     companion object {

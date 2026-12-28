@@ -2,6 +2,7 @@ package com.github.cgang.myiptv
 
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.util.Log
@@ -9,6 +10,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -31,22 +33,57 @@ open class MainActivity : AppCompatActivity() {
     private var lastPlaylistUrl: String? = null
     private var lastEpgUrl: String? = null
     private var programInfoExpired: Long = 0L
+    private var channelNumberInput = StringBuilder()
+    private var channelNumberTimeout: Long = 0L
+
+    /**
+     * Device type detection using robust heuristics.
+     * Cached for performance.
+     */
+    private val isTvDevice by lazy { DeviceUtils.isTv(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Log.d(TAG, "onCreate()")
+        Log.d(TAG, "Device type: ${if (isTvDevice) "TV" else "Handheld"} (UI mode detection)")
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.main_activity)
+
+        // Use TV-specific layout for TV devices to avoid playlist positioning issues
+        val layoutResId = if (isTvDevice) {
+            R.layout.main_activity_tv
+        } else {
+            R.layout.main_activity_handheld
+        }
+        setContentView(layoutResId)
+
+        // Use appropriate playlist fragment based on device type
+        val playlistFragment = if (isTvDevice) {
+            TvPlaylistFragment.create()
+        } else {
+            HandheldPlaylistFragment.create()
+        }
+
         supportFragmentManager
             .beginTransaction()
-            .add(R.id.playlist_fragment, PlaylistFragment(viewModel))
+            .add(R.id.playlist_fragment, playlistFragment)
             .add(R.id.program_info_fragment, ProgramInfoFragment(this))
             .commit()
 
         preferences = PreferenceManager.getDefaultSharedPreferences(this)
         changeSettings =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                // Clear group filter when returning from settings on handheld
+                if (!isTvDevice) {
+                    viewModel.setGroup("")
+                }
                 onPreferenceChanged(0)
             }
+
+        // Pre-focus playlist for TV devices (D-pad navigation)
+        if (isTvDevice) {
+            Handler(mainLooper).postDelayed({
+                playlistFrag()?.listView?.requestFocus()
+            }, 100)
+        }
 
         viewModel.getPlayingChannel().observe(this) {
             play(it)
@@ -62,6 +99,14 @@ open class MainActivity : AppCompatActivity() {
             updateProgramInfo(it)
         }
 
+        // Observe loading state
+        viewModel.isLoading.observe(this) { isLoading ->
+            showLoadingIndicator(isLoading)
+        }
+        viewModel.loadingMessage.observe(this) { message ->
+            updateLoadingMessage(message)
+        }
+
         onPreferenceChanged(DEFAULT_MAX_AGE)
     }
 
@@ -71,6 +116,13 @@ open class MainActivity : AppCompatActivity() {
             resources.getString(R.string.default_buffer_duration)
         )
         return text?.toInt() ?: 0
+    }
+
+    fun getMulticastInterface(): String {
+        return preferences.getString(
+            MULTICAST_INTERFACE,
+            resources.getString(R.string.default_multicast_interface)
+        ) ?: resources.getString(R.string.default_multicast_interface)
     }
 
     private fun hideSystemUI() {
@@ -92,6 +144,12 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // Only handle touch events on handheld devices
+        // TV devices should use D-pad navigation
+        if (isTvDevice) {
+            return super.onTouchEvent(event)
+        }
+
         val layout = findFrameLayout(R.id.playlist_fragment)
         if (layout.visibility == View.VISIBLE) {
             return if (event.action == MotionEvent.ACTION_UP) {
@@ -103,7 +161,6 @@ open class MainActivity : AppCompatActivity() {
         }
 
         return if (event.action == MotionEvent.ACTION_UP) {
-            viewModel.setGroup("") // disable group
             layout.visibility = View.VISIBLE
             showControls()
             true
@@ -143,9 +200,9 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun playlistFrag(): PlaylistFragment? {
+    private fun playlistFrag(): BasePlaylistFragment? {
         val frag = supportFragmentManager.findFragmentById(R.id.playlist_fragment)
-        return if (frag is PlaylistFragment) frag else null
+        return if (frag is BasePlaylistFragment) frag else null
     }
 
     private fun playbackFrag(): PlaybackFragment? {
@@ -195,18 +252,27 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showConfig() {
-        val intent = Intent(this, SettingsActivity::class.java)
+    /**
+     * Show settings activity.
+     * Made internal for access from PlaylistFragment.
+     */
+    internal fun showConfig() {
+        val isTv = packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+            || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val intent = if (isTv) {
+            Intent(this, TvSettingsActivity::class.java)
+        } else {
+            Intent(this, HandheldSettingsActivity::class.java)
+        }
         changeSettings.launch(intent)
     }
 
     private fun onPreferenceChanged(maxAge: Int) {
         val defaultPlaylistUrl = resources.getString(R.string.default_playlist_url)
         preferences.getString(PLAYLIST_URL, defaultPlaylistUrl)?.let {
-            if (lastPlaylistUrl != it) {
-                viewModel.downloadPlaylist(it, maxAge)
-                lastPlaylistUrl = it
-            }
+            // Always re-download playlist to detect changes (cache is disabled for playlists)
+            viewModel.downloadPlaylist(it, maxAge)
+            lastPlaylistUrl = it
         }
 
         preferences.getString(EPG_URL, null)?.let {
@@ -232,6 +298,15 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // Handle channel number input (0-9)
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            val digit = keyCode - KeyEvent.KEYCODE_0
+            channelNumberInput.append(digit)
+            channelNumberTimeout = System.currentTimeMillis() + CHANNEL_NUMBER_TIMEOUT_MS
+            Log.d(TAG, "Channel number input: $channelNumberInput")
+            return true
+        }
+
         return when (keyCode) {
             KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                 return true
@@ -242,7 +317,28 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_MENU) {
+        // Check if channel number timeout has expired
+        if (channelNumberInput.isNotEmpty() && System.currentTimeMillis() > channelNumberTimeout) {
+            channelNumberInput.clear()
+        }
+
+        // Handle Enter key for channel number input
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
+            if (channelNumberInput.isNotEmpty()) {
+                val digit = channelNumberInput.toString().toIntOrNull()
+                if (digit != null) {
+                    switchToChannelByNumber(digit)
+                }
+                channelNumberInput.clear()
+                return true
+            }
+        }
+
+        // Handle settings keycodes (MENU, SETTINGS, HELP)
+        // Support multiple remote control conventions for TV devices
+        if (keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_SETTINGS ||
+            keyCode == KeyEvent.KEYCODE_HELP) {
             showConfig()
             return true
         }
@@ -327,6 +423,24 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun switchToChannelByNumber(channelNumber: Int) {
+        val playlist = viewModel.getPlaylist().value
+        if (playlist == null || playlist.channels.isEmpty()) {
+            Log.w(TAG, "Playlist not available")
+            return
+        }
+
+        // Channel numbers are typically 1-based
+        val index = channelNumber - 1
+        if (index >= 0 && index < playlist.channels.size) {
+            val channel = playlist.channels[index]
+            Log.i(TAG, "Switching to channel $channelNumber: ${channel.name}")
+            viewModel.switchChannel(channel)
+        } else {
+            Log.w(TAG, "Channel number $channelNumber out of range (1-${playlist.channels.size})")
+        }
+    }
+
     private fun updateProgramInfo(program: Program?) {
         if (program == null) {
             return
@@ -339,6 +453,20 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showLoadingIndicator(show: Boolean) {
+        val loadingIndicator = findViewById<View>(R.id.loading_indicator)
+        if (loadingIndicator != null) {
+            loadingIndicator.visibility = if (show) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun updateLoadingMessage(message: String?) {
+        val loadingText = findViewById<TextView>(R.id.loading_text)
+        if (loadingText != null && message != null) {
+            loadingText.text = message
+        }
+    }
+
     companion object {
         private val TAG = MainActivity::class.java.simpleName
         const val PLAYLIST_URL = "PlaylistUrl"
@@ -346,9 +474,11 @@ open class MainActivity : AppCompatActivity() {
         const val BUFFER_DURATION = "BufferDuration"
         const val PREFER_PLAYLIST_EPG = "PreferPlaylistEPG"
         const val ENABLE_ALL_CHANNELS = "EnableAllChannelsGroup"
+        const val MULTICAST_INTERFACE = "MulticastInterface"
         const val PREV = -1
         const val NEXT = 1
         const val PROGRAM_INFO_TTL = 5 * 1000L // milliseconds
-        const val DEFAULT_MAX_AGE = 12
+        const val DEFAULT_MAX_AGE = 1
+        const val CHANNEL_NUMBER_TIMEOUT_MS = 3000L // 3 seconds timeout for channel number input
     }
 }
